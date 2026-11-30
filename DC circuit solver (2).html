@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>DC circuit solver</title>
+<style>
+:root{color-scheme:light;--bg:#f3f1ea;--ink:#1b2a41;--dim:#6b7686;--dot:#b9bfc9;--paper:#fbfaf6;--acc:#c2410c;--line:#d6d2c6;--v:#1d4ed8;
+box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;--bg:#12171f;--ink:#e4e9f2;--dim:#8b97a8;--dot:#3a4352;--paper:#18202b;--acc:#fb923c;--line:#2d3644;--v:#7aa2ff}}
+*{box-sizing:border-box}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 Georgia,"Times New Roman",serif;padding:12px}
+h1{font-size:20px;margin:4px 0 10px;font-weight:600}
+#bar{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}
+button{font:inherit;font-size:14px;padding:7px 11px;border:1px solid var(--line);background:var(--paper);color:var(--ink);border-radius:6px;cursor:pointer}
+button.on{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+button.run{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600;margin-left:auto}
+button:focus-visible,input:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+#hint{color:var(--dim);font-size:13px;min-height:20px;margin-bottom:6px}
+svg{width:100%;height:auto;background:var(--paper);border:1px solid var(--line);border-radius:6px;touch-action:manipulation;display:block}
+.dot{fill:var(--dot)}.el{stroke:var(--ink);stroke-width:2.5;fill:none;stroke-linecap:round}
+.el.sel{stroke:var(--acc)}.body{fill:var(--paper)}
+.lbl{fill:var(--ink);font:12px Georgia,serif}.vl{fill:var(--v);font:600 12px Georgia,serif;paint-order:stroke;stroke:var(--paper);stroke-width:4px}
+.pend{fill:var(--acc)}
+.arr{stroke:var(--acc);stroke-width:2.5;fill:none;stroke-linecap:round;stroke-linejoin:round}
+.al{fill:var(--acc);font:600 12px Georgia,serif}
+.flow{stroke:var(--acc);stroke-width:4;stroke-dasharray:0.1 14;stroke-linecap:round;fill:none;animation:mv .5s linear infinite}
+@keyframes mv{to{stroke-dashoffset:-14.1}}
+@media (prefers-reduced-motion:reduce){.flow{animation:none}}
+#panel{margin:8px 0;min-height:36px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+input{font:inherit;padding:6px 8px;width:110px;border:1px solid var(--line);border-radius:6px;background:var(--paper);color:var(--ink)}
+pre{background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:10px;overflow-x:auto;margin:8px 0 0;font:13px/1.55 ui-monospace,Menlo,Consolas,monospace;white-space:pre}
+.err{color:var(--acc)}
+</style></head><body>
+<h1>DC circuit solver</h1>
+<div id="bar">
+ <button data-tool="select">Select</button><button data-tool="V">Source</button><button data-tool="R">Resistor</button>
+ <button data-tool="W">Wire</button><button data-tool="G">Ground</button><button id="clear">Clear</button><button class="run" id="run">Run</button>
+</div>
+<div id="hint"></div>
+<svg id="svg" viewBox="0 0 640 400" role="img" aria-label="Circuit grid"></svg>
+<div id="panel"></div>
+<pre id="out">Press Run to solve.</pre>
+<script>
+// ---------- Model ----------
+const S=40,O=20,COLS=16,ROWS=10;
+let comps=[],tool='select',pending=null,sel=null,result=null,count={V:0,R:0};
+const K=p=>p[0]+','+p[1], px=p=>[O+p[0]*S,O+p[1]*S];
+function add(type,a,b,value){const c={id:Math.random().toString(36).slice(2),type,a,b,value};
+  if(type==='V'||type==='R'){c.name=type+(++count[type]);c.value=value??(type==='V'?10:1000);}
+  comps.push(c);return c}
+function example(){comps=[];count={V:0,R:0};
+  add('V',[3,2],[3,6],12);add('R',[3,2],[7,2],1000);add('R',[7,2],[7,6],1000);add('W',[7,6],[3,6]);add('G',[3,6])}
+
+// ---------- Values ----------
+function parseVal(s){const m=String(s).trim().match(/^([+-]?\d*\.?\d+(?:e[+-]?\d+)?)\s*([kKMm]?)/i);
+  if(!m)return NaN;const f={k:1e3,K:1e3,M:1e6,m:1e-3,'':1}[m[2]]??1;return parseFloat(m[1])*f}
+function fmt(x,u){if(Math.abs(x)<1e-12)return '0 '+u;
+  const P=[[1e6,'M'],[1e3,'k'],[1,''],[1e-3,'m'],[1e-6,'µ'],[1e-9,'n']];
+  const p=P.find(q=>Math.abs(x)>=q[0])||P[5];return parseFloat((x/p[0]).toPrecision(4))+' '+p[1]+u}
+
+// ---------- Solver (modified nodal analysis) ----------
+function solve(){
+  const par=new Map();
+  const find=k=>{if(!par.has(k))par.set(k,k);while(par.get(k)!==k){par.set(k,par.get(par.get(k)));k=par.get(k)}return k};
+  const uni=(a,b)=>par.set(find(a),find(b));
+  comps.filter(c=>c.type==='W').forEach(c=>uni(K(c.a),K(c.b)));
+  const gs=comps.filter(c=>c.type==='G');
+  if(!gs.length)throw Error('Add a ground so node voltages have a reference.');
+  gs.forEach(g=>uni(K(g.a),K(gs[0].a)));
+  const gr=find(K(gs[0].a));
+  const els=comps.filter(c=>c.type==='R'||c.type==='V');
+  if(!els.length)throw Error('Add at least one source and one resistor.');
+  els.forEach(c=>{if(!isFinite(c.value)||(c.type==='R'&&c.value<=0))throw Error('Check the value of '+c.name+'.')});
+  const idx=new Map(),reps=[];
+  els.forEach(c=>[c.a,c.b].forEach(p=>{const r=find(K(p));if(r!==gr&&!idx.has(r)){idx.set(r,idx.size);reps.push(p)}}));
+  const n=idx.size,vs=els.filter(c=>c.type==='V'),N=n+vs.length;
+  const A=Array.from({length:N},()=>Array(N).fill(0)),z=Array(N).fill(0);
+  const ni=p=>{const r=find(K(p));return r===gr?-1:idx.get(r)};
+  els.filter(c=>c.type==='R').forEach(c=>{const g=1/c.value,i=ni(c.a),j=ni(c.b);
+    if(i>=0)A[i][i]+=g;if(j>=0)A[j][j]+=g;if(i>=0&&j>=0){A[i][j]-=g;A[j][i]-=g}});
+  vs.forEach((c,k)=>{const r=n+k,i=ni(c.a),j=ni(c.b);
+    if(i>=0){A[i][r]+=1;A[r][i]+=1}if(j>=0){A[j][r]-=1;A[r][j]-=1}z[r]=c.value});
+  const x=gauss(A,z);
+  const volt=p=>{const i=ni(p);return i<0?0:x[i]};
+  const br=els.map(c=>({c,i:c.type==='R'?(volt(c.a)-volt(c.b))/c.value:-x[n+vs.indexOf(c)]}));
+  // wire currents: inject each part's current at its terminals, then sum up a spanning tree (leaves first)
+  const inj=new Map(),addI=(p,v)=>inj.set(K(p),(inj.get(K(p))||0)+v);
+  br.forEach(({c,i})=>{if(c.type==='R'){addI(c.a,-i);addI(c.b,i)}else{addI(c.a,i);addI(c.b,-i)}});
+  const wires={},adj=new Map(),seen=new Set();
+  comps.filter(c=>c.type==='W').forEach(w=>{const a=K(w.a),b=K(w.b);[a,b].forEach(k=>adj.has(k)||adj.set(k,[]));adj.get(a).push([b,w]);adj.get(b).push([a,w])});
+  const dfs=(u,pw)=>{seen.add(u);let s=inj.get(u)||0;
+    for(const[v,w] of adj.get(u)){if(w===pw||seen.has(v))continue;
+      const sv=dfs(v,w);wires[w.id]=K(w.a)===v?sv:-sv;s+=sv}
+    return s};
+  for(const k of adj.keys())if(!seen.has(k))dfs(k,null);
+  return{reps,n,volt,
+    nodes:reps.map((p,i)=>({name:'N'+(i+1),p,v:x[i]})),
+    name:p=>{const i=ni(p);return i<0?'GND':'N'+(i+1)},
+    branches:br,wires,A,z,x};
+}
+function gauss(A,z){const N=z.length,M=A.map((r,i)=>[...r,z[i]]);
+  for(let c=0;c<N;c++){let p=c;for(let r=c+1;r<N;r++)if(Math.abs(M[r][c])>Math.abs(M[p][c]))p=r;
+    if(Math.abs(M[p][c])<1e-12)throw Error('Circuit can’t be solved. Look for a part not connected to ground, or a source wired straight across itself.');
+    [M[c],M[p]]=[M[p],M[c]];
+    for(let r=0;r<N;r++)if(r!==c){const f=M[r][c]/M[c][c];for(let k=c;k<=N;k++)M[r][k]-=f*M[c][k]}}
+  return M.map((r,i)=>r[N]/r[i])}
+
+// ---------- Renderer ----------
+const svg=document.getElementById('svg');
+function draw(){
+  let h='';
+  for(let c=0;c<COLS;c++)for(let r=0;r<ROWS;r++){const[x,y]=px([c,r]);h+=`<circle class="dot" cx="${x}" cy="${y}" r="2"/>`}
+  comps.forEach(c=>{
+    const [x1,y1]=px(c.a),cls='el'+(sel===c.id?' sel':'');
+    if(c.type==='G'){h+=`<g class="${cls}"><path d="M${x1} ${y1}v12M${x1-12} ${y1+12}h24M${x1-8} ${y1+18}h16M${x1-4} ${y1+24}h8"/></g><circle data-id="${c.id}" cx="${x1}" cy="${y1+12}" r="18" fill="transparent"/>`;return}
+    const[x2,y2]=px(c.b),dx=x2-x1,dy=y2-y1,L=Math.hypot(dx,dy),ang=Math.atan2(dy,dx)*180/Math.PI,ux=dx/L,uy=dy/L;
+    if(c.type==='W'){h+=`<line class="${cls}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"/>`}
+    else{
+      const mx=(x1+x2)/2,my=(y1+y2)/2,horiz=y1===y2;
+      let g=`<g class="${cls}" transform="translate(${x1} ${y1}) rotate(${ang})">`;
+      if(c.type==='R')g+=`<path d="M0 0H${L/2-22}M${L/2+22} 0H${L}"/><rect class="body" x="${L/2-22}" y="-8" width="44" height="16"/>`;
+      else g+=`<path d="M0 0H${L/2-4}M${L/2+4} 0H${L}M${L/2-4} -15V15M${L/2+4} -8V8"/>`;
+      h+=g+'</g>';
+      const txt=c.name+' = '+fmt(c.value,c.type==='V'?'V':'Ω');
+      h+= horiz?`<text class="lbl" x="${mx}" y="${my-16}" text-anchor="middle">${txt}</text>`
+               :`<text class="lbl" x="${mx+16}" y="${my+4}">${txt}</text>`;
+      if(c.type==='V')h+=`<text class="lbl" x="${x1+ux*12-uy*11}" y="${y1+uy*12+(ux?-8:4)}" text-anchor="middle">+</text>`;
+    }
+    h+=`<line data-id="${c.id}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="transparent" stroke-width="24"/>`;
+  });
+  if(pending){const[x,y]=px(pending);h+=`<circle class="pend" cx="${x}" cy="${y}" r="6"/>`}
+  if(result)result.branches.forEach(b=>{const c=b.c;if(Math.abs(b.i)<1e-12)return;
+    const[x1,y1]=px(c.a),[x2,y2]=px(c.b),horiz=y1===y2,L=Math.hypot(x2-x1,y2-y1);
+    const fwd=(c.type==='R')===(b.i>0); // R: a→b when positive; source: b→a (inside, − to +) when positive
+    const s=fwd?1:-1,ux=(x2-x1)/L*s,uy=(y2-y1)/L*s,cx=(x1+x2)/2+(horiz?0:-24),cy=(y1+y2)/2+(horiz?24:0);
+    const tx=cx+ux*15,ty=cy+uy*15,bx=tx-ux*8,by=ty-uy*8;
+    h+=`<path class="arr" d="M${cx-ux*15} ${cy-uy*15}L${tx} ${ty}M${bx-uy*5} ${by+ux*5}L${tx} ${ty}L${bx+uy*5} ${by-ux*5}"/>`;
+    h+=horiz?`<text class="al" x="${cx}" y="${cy+18}" text-anchor="middle">${fmt(Math.abs(b.i),'A')}</text>`
+            :`<text class="al" x="${cx-10}" y="${cy+4}" text-anchor="end">${fmt(Math.abs(b.i),'A')}</text>`;
+  });
+  if(result){const dir=(c,fwd)=>{const[x1,y1]=px(c.a),[x2,y2]=px(c.b);
+      return fwd?`<line class="flow" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"/>`:`<line class="flow" x1="${x2}" y1="${y2}" x2="${x1}" y2="${y1}"/>`};
+    result.branches.forEach(b=>{if(Math.abs(b.i)>1e-12)h+=dir(b.c,(b.c.type==='R')===(b.i>0))});
+    Object.entries(result.wires).forEach(([id,f])=>{if(Math.abs(f)>1e-12)h+=dir(comps.find(c=>c.id===id),f>0)})}
+  if(result)result.nodes.forEach(n=>{const[x,y]=px(n.p);h+=`<text class="vl" x="${x+8}" y="${y-8}">${n.name}: ${fmt(n.v,'V')}</text>`});
+  svg.innerHTML=h;
+}
+
+// ---------- Editor ----------
+const hints={select:'Tap a part to edit or delete it.',V:'Tap the + end, then the − end.',R:'Tap one end, then the other.',W:'Tap one end, then the other.',G:'Tap a grid point to place ground.'};
+function setTool(t){tool=t;pending=null;sel=null;document.querySelectorAll('[data-tool]').forEach(b=>b.classList.toggle('on',b.dataset.tool===t));
+  document.getElementById('hint').textContent=hints[t];panel();draw()}
+function gridPoint(e){const pt=svg.createSVGPoint();pt.x=e.clientX;pt.y=e.clientY;const q=pt.matrixTransform(svg.getScreenCTM().inverse());
+  return[Math.max(0,Math.min(COLS-1,Math.round((q.x-O)/S))),Math.max(0,Math.min(ROWS-1,Math.round((q.y-O)/S)))]}
+svg.addEventListener('click',e=>{
+  const id=e.target.dataset&&e.target.dataset.id;
+  if(tool==='select'){sel=id||null;panel();draw();return}
+  const p=gridPoint(e);
+  if(tool==='G'){add('G',p);result=null;draw();return}
+  if(!pending){pending=p;draw();return}
+  let b=p;if(p[0]!==pending[0]&&p[1]!==pending[1]){ // keep parts axis-aligned
+    if(Math.abs(p[0]-pending[0])>=Math.abs(p[1]-pending[1]))b=[p[0],pending[1]];else b=[pending[0],p[1]]}
+  if(K(b)!==K(pending)){add(tool,pending,b);result=null}
+  pending=null;draw();
+});
+function panel(){const el=document.getElementById('panel'),c=comps.find(c=>c.id===sel);
+  if(!c){el.innerHTML='';return}
+  const val=(c.type==='V'||c.type==='R');
+  el.innerHTML=(val?`<label>${c.name} <input id="val" value="${c.value}" inputmode="decimal" aria-label="Value"> ${c.type==='V'?'V':'Ω'}</label>`:`<span>${c.type==='W'?'Wire':'Ground'}</span>`)+`<button id="del">Delete</button>`;
+  if(val)document.getElementById('val').addEventListener('input',ev=>{const v=parseVal(ev.target.value);if(!isNaN(v)){c.value=v;result=null;draw()}});
+  document.getElementById('del').onclick=()=>{comps=comps.filter(x=>x.id!==c.id);sel=null;result=null;panel();draw()};
+}
+document.querySelectorAll('[data-tool]').forEach(b=>b.onclick=()=>setTool(b.dataset.tool));
+document.getElementById('clear').onclick=()=>{comps=[];count={V:0,R:0};result=null;sel=null;panel();draw();out('Press Run to solve.')};
+addEventListener('keydown',e=>{if(e.key==='Escape'){pending=null;draw()}});
+function out(t,err){const o=document.getElementById('out');o.textContent=t;o.className=err?'err':''}
+
+// ---------- Run ----------
+document.getElementById('run').onclick=()=>{
+  try{
+    result=solve();const r=result;
+    let t='Node voltages\n  GND  '+fmt(0,'V')+'\n';
+    r.nodes.forEach(n=>t+=`  ${n.name.padEnd(4)} ${fmt(n.v,'V')}\n`);
+    t+='\nBranch currents\n';
+    r.branches.forEach(b=>{const c=b.c;
+      t+=c.type==='R'?`  ${c.name.padEnd(4)} ${r.name(c.a)} → ${r.name(c.b)}  ${fmt(b.i,'A')}\n`
+                     :`  ${c.name.padEnd(4)} out of +  ${fmt(b.i,'A')}\n`});
+    const un=r.nodes.map(n=>n.name).concat(r.branches.filter(b=>b.c.type==='V').map(b=>'I_'+b.c.name));
+    t+='\nHow it was solved: A·x = z\n  unknowns x = ['+un.join(', ')+']\n';
+    r.A.forEach((row,i)=>{t+='  ['+row.map(v=>String(parseFloat(v.toPrecision(3))).padStart(7)).join('')+' ] = '+parseFloat(r.z[i].toPrecision(4)).toString().padEnd(6)+(i<r.n?' KCL at '+r.nodes[i].name:' source equation')+'\n'});
+    t+='\nMoving dots and arrows show conventional current direction.';out(t);
+  }catch(err){result=null;out(err.message,true)}
+  draw();
+};
+example();setTool('select');
+</script></body></html>
