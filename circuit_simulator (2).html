@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Circuit Lab</title>
+<style>
+*{box-sizing:border-box}body{margin:0;height:100dvh;display:flex;flex-direction:column;background:#10151c;color:#dde;font:13px system-ui}
+button{background:#232c3a;color:#dde;border:1px solid #3a475a;border-radius:6px;padding:7px 9px;font:inherit;white-space:nowrap}
+button.on{background:#2f6fed;border-color:#2f6fed}button.go{background:#1f9d55;border-color:#1f9d55;color:#fff;font-weight:700}
+.row{display:flex;gap:5px;padding:5px;overflow-x:auto;flex:none}
+#cv{flex:1;min-height:0;width:100%;touch-action:none;display:block}
+#panel{flex:none;max-height:42vh;overflow:auto;border-top:1px solid #333;padding:8px}
+input{background:#0b0f14;color:#fff;border:1px solid #3a475a;border-radius:5px;padding:6px;width:90px}
+label{margin-right:8px}pre{font:11px/1.45 ui-monospace,monospace;white-space:pre;overflow-x:auto;margin:8px 0 0}
+</style></head><body>
+<div class="row"><button id="undo">↶ Undo</button><button id="redo">↷ Redo</button><button id="clr">Clear</button><button class="go" id="run">▶ Run</button></div>
+<div class="row" id="tools"></div>
+<div id="zm"><button id="zi">🔍＋<br>Zoom in</button><button id="zo">🔍－<br>Zoom out</button></div>
+<canvas id="cv"></canvas>
+<style>#zm{position:fixed;right:8px;top:104px;z-index:5;display:flex;flex-direction:column;gap:6px}#zm button{background:#232c3acc;font-size:12px;padding:8px 10px}</style>
+<div id="panel"><div id="props"></div><pre id="out">Press Run to solve. Results and every solving step appear here.</pre></div>
+<script>
+const G=20,$=i=>document.getElementById(i);
+// type: [label, default value, name prefix, unit]
+const T={V:['DC V',10,'V','V'],AC:['AC V',5,'VAC','V'],I:['DC I',.001,'I','A'],R:['Resistor',1000,'R','Ω'],C:['Capacitor',1e-6,'C','F'],L:['Inductor',.001,'L','H'],D:['Diode',,'D'],SW:['Switch',,'S'],A:['Ammeter',,'AM'],W:['Wire',,'W'],G:['Ground',,'GND']};
+let comps=[],undo=[],redo=[],sel=null,tool='S',pend=null,mouse=[0,0],view={s:1.4,x:20,y:20},res=null,uid=0,drag=null,offs={},tm=0,DT=0,last=0;
+const cv=$('cv'),X=cv.getContext('2d');
+
+/* ---------- helpers ---------- */
+const si=(x,u)=>{const a=Math.abs(x);if(a<1e-13)return'0 '+u;for(const[f,p]of[[1e9,'G'],[1e6,'M'],[1e3,'k'],[1,''],[1e-3,'m'],[1e-6,'µ'],[1e-9,'n'],[1e-12,'p']])if(a>=f*.9995)return+(x/f).toPrecision(4)+' '+p+u;return x.toExponential(2)+' '+u};
+const num=s=>{const m=/^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)\s*(meg|[pnuµmkKMG])?/i.exec(s);if(!m)return NaN;const u=m[2];return +m[1]*(!u?1:u.toLowerCase()=='meg'?1e6:{p:1e-12,n:1e-9,u:1e-6,'µ':1e-6,m:1e-3,k:1e3,K:1e3,M:1e6,G:1e9}[u])};
+const vtxt=c=>c.t=='SW'?(c.on?'closed':'open'):c.t=='AC'?si(c.v,'V')+' '+c.f+'Hz':c.v!==undefined?si(c.v,T[c.t][3]):'';
+
+/* ---------- editing / history ---------- */
+function snap(){undo.push(JSON.stringify(comps));if(undo.length>100)undo.shift();redo=[]}
+function add(t,a,b){snap();let n=1,p=T[t][2];while(comps.some(c=>c.name==p+n))n++;const c={id:++uid,t,a,b,name:p+n};if(T[t][1]!==undefined)c.v=T[t][1];if(t=='AC')c.f=50;if(t=='SW')c.on=true;comps.push(c);return c}
+function reset(){sel=null;pend=null;showProps();res&&run()}
+function undoF(){if(!undo.length)return;redo.push(JSON.stringify(comps));comps=JSON.parse(undo.pop());reset()}
+function redoF(){if(!redo.length)return;undo.push(JSON.stringify(comps));comps=JSON.parse(redo.pop());reset()}
+function delSel(){if(!sel)return;snap();comps=comps.filter(c=>c!==sel);reset()}
+function zoom(f,cx,cy){const s=Math.max(.3,Math.min(4,view.s*f));f=s/view.s;view.x=cx-(cx-view.x)*f;view.y=cy-(cy-view.y)*f;view.s=s}
+const gp=(px,py)=>[Math.round((px-view.x)/view.s/G),Math.round((py-view.y)/view.s/G)];
+function hit(w){for(const c of[...comps].reverse()){const a=c.a,b=c.t=='G'?c.a:c.b,x=a[0]*G,y=a[1]*G,dx=(b[0]-a[0])*G,dy=(b[1]-a[1])*G,l=dx*dx+dy*dy||1,t=Math.max(0,Math.min(1,((w[0]-x)*dx+(w[1]-y)*dy)/l));if(Math.hypot(w[0]-x-t*dx,w[1]-y-t*dy)<(c.t=='G'?18:9))return c}}
+function tap(px,py){const p=gp(px,py);
+ if(tool=='S'){sel=hit([(px-view.x)/view.s,(py-view.y)/view.s])||null;return showProps()}
+ if(tool=='G')sel=add('G',p);
+ else if(!pend)pend=p;
+ else if(pend[0]==p[0]&&pend[1]==p[1])pend=null;
+ else{const c=add(tool,pend,p);sel=tool=='W'?null:c;pend=tool=='W'?p:null}
+ showProps();res&&run()}
+function showProps(){const c=sel,p=$('props');
+ if(!c){p.innerHTML='<i>Select tool: tap a part to edit its value. To place: choose a tool, tap the start point, then the end point (Ground = one tap). Drag to pan. Long plate of DC V = +.</i>';return}
+ const t=T[c.t];let h=`<b>${c.name||t[0]}</b> · ${t[0]} `;
+ if(c.v!==undefined)h+=`<label>Value (${t[3]}) <input id="e_v" value="${c.v}"></label>`;
+ if(c.f!==undefined)h+=`<label>Hz <input id="e_f" value="${c.f}"></label>`;
+ if(c.on!==undefined)h+=`<label><input type="checkbox" id="e_o" style="width:auto" ${c.on?'checked':''}> closed</label>`;
+ p.innerHTML=h+'<button id="e_d">Delete</button>';
+ const ch=(id,fn)=>{const el=$(id);if(el)el.onchange=()=>{snap();fn(el);res&&run()}};
+ ch('e_v',el=>{const v=num(el.value);if(!isNaN(v)&&(v>0||['V','AC','I'].includes(c.t)))c.v=v;el.value=c.v});
+ ch('e_f',el=>{const v=num(el.value);if(v>0)c.f=v;el.value=c.f});
+ ch('e_o',el=>c.on=el.checked);$('e_d').onclick=delSel}
+
+/* ---------- solver: modified nodal analysis ---------- */
+function gauss(A0,b0){const n=b0.length,A=A0.map((r,i)=>[...r,b0[i]]);
+ for(let c=0;c<n;c++){let p=c;for(let r=c+1;r<n;r++)if(Math.abs(A[r][c])>Math.abs(A[p][c]))p=r;
+  if(Math.abs(A[p][c])<1e-11)throw Error('Singular matrix: look for floating nodes, open loops, or ideal voltage sources in parallel / in a loop.');
+  [A[c],A[p]]=[A[p],A[c]];
+  for(let r=c+1;r<n;r++){const m=A[r][c]/A[c][c];if(m)for(let k=c;k<=n;k++)A[r][k]-=m*A[c][k]}}
+ const x=Array(n).fill(0);for(let r=n-1;r>=0;r--){let s=A[r][n];for(let k=r+1;k<n;k++)s-=A[r][k]*x[k];x[r]=s/A[r][r]}
+ return{x,U:A}}
+function solve(o){
+ const P={},f=k=>{if(P[k]===undefined)P[k]=k;while(P[k]!==k)k=P[k];return k},K=p=>p[0]+','+p[1],un=(a,b)=>{a=f(a);b=f(b);if(a!=b)P[a]=b};
+ comps.forEach(c=>c.t=='W'&&un(K(c.a),K(c.b)));
+ const gs=comps.filter(c=>c.t=='G');if(!gs.length)throw Error('Place a Ground (0 V reference) first.');
+ gs.forEach(g=>un(K(g.a),K(gs[0].a)));
+ const ids={[f(K(gs[0].a))]:0};let n=0;
+ const nd=p=>{const r=f(K(p));if(ids[r]===undefined)ids[r]=++n;return ids[r]};
+ const E=comps.filter(c=>c.t!='W'&&c.t!='G').map(c=>({...c,na:nd(c.a),nb:nd(c.b)}));
+ if(!E.length)throw Error('Add some components.');
+ let nb=0;E.forEach(e=>{if(['V','AC','A','L'].includes(e.t))e.k=n+nb++});const N=n+nb;if(!N)throw Error('Nothing to solve (everything is on ground).');
+ const unk=[];for(let i=1;i<=n;i++)unk.push('V(N'+i+')');E.filter(e=>e.k!==undefined).forEach(e=>unk.push('I('+e.name+')'));
+ const acs=E.filter(e=>e.t=='AC'),ac=acs.length>0,w=ac?2*Math.PI*acs[0].f:0,Is=1e-14,nVt=.02585,vd={},hasD=!ac&&E.some(e=>e.t=='D');
+ const build=()=>{const Z=()=>Array.from({length:N},()=>Array(N).fill(0)),Gr=Z(),Gi=Z(),br=Array(N).fill(0),bi=Array(N).fill(0);
+  const A=(M,r,c,v)=>{if(r>=0&&c>=0)M[r][c]+=v},B=(r,v)=>{if(r>=0)br[r]+=v};
+  const Y=(p,q,g,b)=>{A(Gr,p,p,g);A(Gr,q,q,g);A(Gr,p,q,-g);A(Gr,q,p,-g);A(Gi,p,p,b);A(Gi,q,q,b);A(Gi,p,q,-b);A(Gi,q,p,-b)};
+  for(let i=0;i<n;i++)Gr[i][i]+=1e-12;
+  E.forEach(e=>{const p=e.na-1,q=e.nb-1,k=e.k;
+   if(e.t=='R'||e.t=='SW')Y(p,q,1/Math.max(e.t=='SW'?(e.on?1e-3:1e9):e.v,1e-9),0);
+   else if(e.t=='C')Y(p,q,1e-12,w*e.v);
+   else if(e.t=='D'){if(!ac){const v=vd[e.id]||0,ex=Math.exp(v/nVt),g=Is/nVt*ex+1e-12;Y(p,q,g,0);const ie=Is*(ex-1)-g*v;B(p,-ie);B(q,ie)}}
+   else if(e.t=='I'){const v=ac?0:e.v;B(p,-v);B(q,v)}
+   else{A(Gr,p,k,1);A(Gr,q,k,-1);A(Gr,k,p,1);A(Gr,k,q,-1);if(e.t=='L')A(Gi,k,k,-w*e.v);br[k]+=e.t=='V'?(ac?0:e.v):e.t=='AC'?e.v:0}});
+  return{Gr,Gi,br,bi}};
+ const lin=M=>{if(!ac){const s=gauss(M.Gr,M.br);return{xr:s.x,xi:Array(N).fill(0),U:s.U}}
+  const A=[...M.Gr.map((r,i)=>[...r,...M.Gi[i].map(v=>-v)]),...M.Gi.map((r,i)=>[...r,...M.Gr[i]])],s=gauss(A,[...M.br,...M.bi]);return{xr:s.x.slice(0,N),xi:s.x.slice(N),U:null}};
+ let M,S,it=0;
+ for(;;){M=build();S=lin(M);if(!hasD)break;let ok=true;
+  E.filter(e=>e.t=='D').forEach(e=>{const vn=(e.na?S.xr[e.na-1]:0)-(e.nb?S.xr[e.nb-1]:0),vo=vd[e.id]||0;if(Math.abs(vn-vo)>1e-7)ok=false;vd[e.id]=Math.min(vn,vo+.2)});
+  if(ok||++it>300)break}
+ const nv=i=>i?[S.xr[i-1],S.xi[i-1]]:[0,0],mag=z=>Math.hypot(z[0],z[1]),ph=z=>Math.atan2(z[1],z[0])*180/Math.PI;
+ const F=(z,u)=>ac?si(mag(z),u)+' ∠'+ph(z).toFixed(1)+'°':si(z[0],u);
+ const cur={};
+ E.forEach(e=>{const a=nv(e.na),b=nv(e.nb),d=[a[0]-b[0],a[1]-b[1]];let I;
+  if(e.k!==undefined)I=[S.xr[e.k],S.xi[e.k]];
+  else if(e.t=='D')I=[ac?0:Is*(Math.exp((vd[e.id]||0)/nVt)-1),0];
+  else if(e.t=='I')I=[ac?0:e.v,0];
+  else{const y=e.t=='C'?[1e-12,w*e.v]:[1/Math.max(e.t=='SW'?(e.on?1e-3:1e9):e.v,1e-9),0];I=[y[0]*d[0]-y[1]*d[1],y[0]*d[1]+y[1]*d[0]]}
+  cur[e.id]={z:I,r:I[0],m:mag(I),ph:Math.atan2(I[1],I[0]),d}});
+ const mags=Array.from({length:n+1},(_,i)=>mag(nv(i))),lo=Math.min(...mags),hi=Math.max(...mags),pts={};
+ E.forEach(e=>[[e.a,e.na],[e.b,e.nb]].forEach(([p,i])=>{if(!pts[i])pts[i]=p}));
+ res={ac,cur,nodeOf:p=>ids[f(K(p))],col:i=>`hsl(${240-240*(hi>lo?(mags[i]-lo)/(hi-lo):.5)},85%,60%)`,pts,V:Array.from({length:n+1},(_,i)=>F(nv(i),'V'))};
+ /* ---- explanation ---- */
+ o.push(ac?`MODE: AC phasor analysis, f=${acs[0].f} Hz (ω=${w.toFixed(2)} rad/s), peak values. DC sources are zeroed, diodes ignored.`:'MODE: DC operating point (C = open circuit, L = short circuit)'+(hasD?`; diodes solved by Newton iteration (${it+1} passes)`:''));
+ o.push('\nSTEP 1 – Nodes & parts. N0 = ground (0 V). Terminals joined by wires share a node.');
+ E.forEach(e=>o.push(`  ${e.name}: ${e.t=='SW'?(e.on?'closed':'open'):vtxt(e)||T[e.t][0]}  a=N${e.na}  b=N${e.nb}`));
+ o.push('\nSTEP 2 – KCL at every node (current leaving the node = 0):');
+ for(let i=1;i<=n;i++){const t=[];E.forEach(e=>{if(e.na==e.nb)return;[[e.na,e.nb,1],[e.nb,e.na,-1]].forEach(([s,m,sg])=>{if(s!=i)return;const d=`(V(N${i})−${m?'V(N'+m+')':'0'})`;
+  t.push(e.k!==undefined?(sg>0?'':'−')+'I('+e.name+')':e.t=='I'?(sg>0?'':'−')+si(ac?0:e.v,'A'):e.t=='C'?`jω${e.name}${d}`:e.t=='D'?`Id${d}`:`${d}/${e.name}`)})});
+  o.push(`  N${i}: ${t.join(' + ')||'(nothing)'} = 0`)}
+ E.filter(e=>e.k!==undefined).forEach(e=>o.push(`  ${e.name}: `+(e.t=='L'?`V(a)−V(b) = jω·${e.name}·I`:`V(a)−V(b) = ${e.t=='A'?0:e.t=='AC'?e.v:ac?0:e.v}`)));
+ o.push('\nSTEP 3 – Matrix form  G·x = b   with x = ['+unk.join(', ')+']');
+ const cl=(r,i)=>ac?`${r.toPrecision(3)}${i<0?'-':'+'}${Math.abs(i).toPrecision(2)}j`:String(+r.toPrecision(4));
+ M.Gr.forEach((r,i)=>o.push('  ['+r.map((v,j)=>cl(v,M.Gi[i][j]).padStart(ac?14:10)).join('')+' ] | '+cl(M.br[i],0)));
+ if(S.U){o.push('\nSTEP 4 – Gaussian elimination (forward) → upper-triangular [U | c]:');S.U.forEach(r=>o.push('  ['+r.slice(0,N).map(v=>String(+v.toPrecision(4)).padStart(10)).join('')+' ] | '+(+r[N].toPrecision(4))));o.push('  Back-substitution from the last row upward gives each unknown.')}
+ else o.push('\nSTEP 4 – Complex system expanded to real 2N×2N form [[Gr,−Gi],[Gi,Gr]] and solved by Gaussian elimination + back-substitution.');
+ o.push('\nSTEP 5 – Solution:');unk.forEach((u,i)=>o.push('  '+u+' = '+(i<n?F(nv(i+1),'V'):F([S.xr[i],S.xi[i]],'A'))));
+ o.push('\n=== NODE VOLTAGES ===');for(let i=0;i<=n;i++)o.push(`  N${i}${i?'':' (GND)'}: ${res.V[i]}`);
+ o.push('\n=== BRANCH CURRENTS (a→b through part), V(a−b), power absorbed ===');
+ E.forEach(e=>{const c=cur[e.id];o.push(`  ${e.name.padEnd(5)} I=${F(c.z,'A')}   V=${F(c.d,'V')}   P=${si(ac?.5*(c.d[0]*c.z[0]+c.d[1]*c.z[1]):c.d[0]*c.z[0],'W')}`)});
+ o.push('\nNegative power = the part is delivering power (sources).')}
+function run(){const o=[];res=null;try{solve(o)}catch(e){res=null;o.push('⚠ '+e.message)}$('out').textContent=o.join('\n');$('out').scrollIntoView({block:'nearest'})}
+
+/* ---------- drawing ---------- */
+function drawComp(c){
+ const col=c===sel?'#ffb02e':'#cfd8e6';X.strokeStyle=col;X.fillStyle=col;X.lineWidth=2;X.lineCap='round';
+ const ax=c.a[0]*G,ay=c.a[1]*G;
+ if(c.t=='G'){X.beginPath();X.moveTo(ax,ay);X.lineTo(ax,ay+10);X.moveTo(ax-12,ay+10);X.lineTo(ax+12,ay+10);X.moveTo(ax-8,ay+15);X.lineTo(ax+8,ay+15);X.moveTo(ax-4,ay+20);X.lineTo(ax+4,ay+20);X.stroke();return}
+ const bx=c.b[0]*G,by=c.b[1]*G,L=Math.hypot(bx-ax,by-ay),ang=Math.atan2(by-ay,bx-ax);
+ if(c.t=='W'){if(res){const n=res.nodeOf(c.a);if(n!==undefined&&c!==sel)X.strokeStyle=res.col(n)}X.beginPath();X.moveTo(ax,ay);X.lineTo(bx,by);X.stroke();return}
+ X.save();X.translate(ax,ay);X.rotate(ang);X.translate(L/2,0);
+ const e=Math.min({R:16,L:16,D:8,SW:16,C:3,V:4,AC:12,I:12,A:12}[c.t],L/2);
+ X.beginPath();X.moveTo(-L/2,0);X.lineTo(-e,0);X.moveTo(e,0);X.lineTo(L/2,0);
+ switch(c.t){
+ case'R':X.moveTo(-16,0);[-1,1,-1,1,-1,1].forEach((s,i)=>X.lineTo(-13+i*5.2,s*7));X.lineTo(16,0);break;
+ case'C':X.moveTo(-3,-10);X.lineTo(-3,10);X.moveTo(3,-10);X.lineTo(3,10);break;
+ case'V':X.moveTo(-4,-11);X.lineTo(-4,11);X.moveTo(4,-6);X.lineTo(4,6);break;
+ case'AC':X.moveTo(12,0);X.arc(0,0,12,0,7);X.moveTo(-8,0);X.bezierCurveTo(-4,-9,-1,-9,0,0);X.bezierCurveTo(1,9,4,9,8,0);break;
+ case'I':X.moveTo(12,0);X.arc(0,0,12,0,7);X.moveTo(-7,0);X.lineTo(7,0);X.moveTo(2,-4);X.lineTo(7,0);X.lineTo(2,4);break;
+ case'A':X.moveTo(12,0);X.arc(0,0,12,0,7);break;
+ case'L':for(let i=0;i<4;i++){X.moveTo(-16+8*i,0);X.arc(-12+8*i,0,4,Math.PI,0)}break;
+ case'D':X.moveTo(-8,-8);X.lineTo(-8,8);X.lineTo(8,0);X.closePath();X.moveTo(8,-8);X.lineTo(8,8);break;
+ case'SW':X.moveTo(-16,0);X.lineTo(c.on?16:12,c.on?0:-11);break}
+ X.stroke();
+ if(c.t=='A'){X.save();X.rotate(-ang);X.font='bold 13px system-ui';X.textAlign='center';X.fillText('A',0,4.5);X.restore()}
+ const I=res&&res.cur[c.id];
+ if(I){const ef=res.ac?I.m*Math.cos(tm*4+I.ph):I.r,m=Math.abs(ef);
+  if(m>1e-11)offs[c.id]=((offs[c.id]||0)+Math.sign(ef)*Math.min(1,.15+Math.log10(1+m*1e3)/4)*DT*.6)%1;
+  if(m>1e-11||res.ac){X.fillStyle='#ffd23f';const n=Math.max(2,Math.floor(L/18));for(let k=0;k<n;k++){const u=(((k/n+(offs[c.id]||0))%1)+1)%1;X.beginPath();X.arc(-L/2+u*L,0,2.6,0,7);X.fill()}}}
+ X.restore();
+ let lbl=c.name+' '+vtxt(c);if(I)lbl+=' · '+si(I.m,'A');
+ X.fillStyle='#9fb3c8';X.font='11px system-ui';
+ const mx=(ax+bx)/2,my=(ay+by)/2;
+ if(Math.abs(by-ay)>Math.abs(bx-ax)){X.textAlign='left';X.fillText(lbl,mx+16,my+4)}else{X.textAlign='center';X.fillText(lbl,mx,my-22)}}
+function draw(ts){
+ DT=Math.min(.05,(ts-last)/1000||0);last=ts;tm=ts/1000;
+ const W=cv.clientWidth,H=cv.clientHeight,d=devicePixelRatio||1;
+ if(cv.width!=Math.round(W*d)||cv.height!=Math.round(H*d)){cv.width=Math.round(W*d);cv.height=Math.round(H*d)}
+ X.setTransform(d,0,0,d,0,0);X.clearRect(0,0,W,H);
+ X.setTransform(d*view.s,0,0,d*view.s,d*view.x,d*view.y);
+ if(view.s>.5){X.fillStyle='#2a3444';const x0=Math.floor(-view.x/view.s/G),x1=Math.ceil((W-view.x)/view.s/G),y0=Math.floor(-view.y/view.s/G),y1=Math.ceil((H-view.y)/view.s/G);
+  for(let i=x0;i<=x1;i++)for(let j=y0;j<=y1;j++)X.fillRect(i*G-1,j*G-1,2,2)}
+ comps.forEach(drawComp);
+ if(res){X.font='bold 11px system-ui';X.textAlign='left';X.fillStyle='#7ee0a1';for(const i in res.pts){const p=res.pts[i];X.fillText((i==0?'GND ':'N'+i+' ')+res.V[i],p[0]*G+5,p[1]*G-6)}}
+ if(pend){X.strokeStyle='#2f6fed';X.setLineDash([4,4]);X.beginPath();X.moveTo(pend[0]*G,pend[1]*G);X.lineTo(mouse[0]*G,mouse[1]*G);X.stroke();X.setLineDash([]);X.fillStyle='#2f6fed';X.beginPath();X.arc(pend[0]*G,pend[1]*G,4,0,7);X.fill()}
+ requestAnimationFrame(draw)}
+
+/* ---------- wiring up UI ---------- */
+const ptrs=new Map();let pd=0;const pdist=()=>{const [a,b]=[...ptrs.values()];return Math.hypot(a[0]-b[0],a[1]-b[1])||1};
+cv.onpointerdown=e=>{cv.setPointerCapture(e.pointerId);ptrs.set(e.pointerId,[e.offsetX,e.offsetY]);if(ptrs.size==2){drag=null;pd=pdist()}else drag={x:e.offsetX,y:e.offsetY,vx:view.x,vy:view.y,m:0}};
+cv.onpointermove=e=>{if(ptrs.has(e.pointerId))ptrs.set(e.pointerId,[e.offsetX,e.offsetY]);
+ if(ptrs.size==2){const [a,b]=[...ptrs.values()],d=pdist();zoom(d/pd,(a[0]+b[0])/2,(a[1]+b[1])/2);pd=d;return}
+ mouse=gp(e.offsetX,e.offsetY);if(drag){const dx=e.offsetX-drag.x,dy=e.offsetY-drag.y;if(Math.hypot(dx,dy)>8)drag.m=1;if(drag.m){view.x=drag.vx+dx;view.y=drag.vy+dy}}};
+cv.onpointerup=cv.onpointercancel=e=>{ptrs.delete(e.pointerId);if(e.type=='pointerup'&&drag&&!drag.m)tap(e.offsetX,e.offsetY);drag=null};
+cv.onwheel=e=>{e.preventDefault();zoom(e.deltaY<0?1.15:1/1.15,e.offsetX,e.offsetY)};
+['S',...Object.keys(T)].forEach(k=>{const b=document.createElement('button');b.textContent=k=='S'?'Select':T[k][0];b.dataset.t=k;b.onclick=()=>{tool=k;pend=null;document.querySelectorAll('#tools button').forEach(x=>x.classList.toggle('on',x===b))};$('tools').appendChild(b)});
+$('tools').firstChild.click();
+$('undo').onclick=undoF;$('redo').onclick=redoF;$('run').onclick=run;
+$('zi').onclick=()=>zoom(1.25,cv.clientWidth/2,cv.clientHeight/2);$('zo').onclick=()=>zoom(.8,cv.clientWidth/2,cv.clientHeight/2);
+$('clr').onclick=()=>{if(comps.length){snap();comps=[];res=null;reset()}};
+onkeydown=e=>{if(/INPUT/.test(e.target.tagName))return;const m=e.ctrlKey||e.metaKey;
+ if(m&&e.key=='z'){e.shiftKey?redoF():undoF();e.preventDefault()}else if(m&&e.key=='y')redoF();
+ else if((e.key=='Delete'||e.key=='Backspace')&&sel)delSel();else if(e.key=='Escape')pend=null};
+// starter circuit: 10 V source + two resistors in series
+add('V',[4,4],[4,10]);add('W',[4,4],[6,4]);add('R',[6,4],[10,4]).v=1000;add('R',[10,4],[10,10]).v=2000;add('W',[10,10],[4,10]);add('G',[4,10]);
+undo=[];showProps();requestAnimationFrame(draw);
+</script></body></html>
