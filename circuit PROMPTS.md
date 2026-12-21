@@ -1,1 +1,1 @@
-
+Add all the sources and components that are required to build a circuit including AC and DC current and voltage sources. Add a option of undo and redo, zoom in and zoom out and build a perfect simulator that shows current flow and all the calculations of the circuit
